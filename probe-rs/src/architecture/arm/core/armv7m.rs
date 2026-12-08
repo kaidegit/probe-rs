@@ -694,6 +694,47 @@ impl<'probe> Armv7m<'probe> {
         })
     }
 
+    /// Drop firmware-owned FPB v1 patches before starting a new boot.
+    ///
+    /// SYSRESETREQ can preserve the debug-domain comparators while the RAM
+    /// remap table is stale (or will be overwritten by the flash algorithm).
+    /// FR8018 must rebuild its ROM patches during the next boot.
+    fn clear_firmware_remaps_before_reset(&mut self) -> Result<(), Error> {
+        let ctrl = FpCtrl::from(self.memory.read_word_32(FpCtrl::get_mmio_address())?);
+        if ctrl.rev() != 0 {
+            return Ok(());
+        }
+
+        // FP_REMAP[29] (RMPSUP) indicates that flash remapping is implemented.
+        const FP_REMAP: u64 = 0xE000_2004;
+        if self.memory.read_word_32(FP_REMAP)? & (1 << 29) == 0 {
+            return Ok(());
+        }
+
+        // Stop the old firmware before removing its patches, including when it
+        // is still installing them. A system reset clears DHCSR.C_HALT.
+        if !Dhcsr(self.memory.read_word_32(Dhcsr::get_mmio_address())?).s_halt() {
+            self.halt(Duration::from_millis(100))?;
+        }
+
+        let mut cleared = 0;
+        for index in 0..(ctrl.num_code() + ctrl.num_lit()) {
+            let addr = FpRev1CompX::get_mmio_address() + u64::from(index) * 4;
+            let comp = FpRev1CompX::from(self.memory.read_word_32(addr)?);
+            // Literal comparators always remap; instruction comparators only
+            // remap with REPLACE=00. Leave ordinary debugger breakpoints alone.
+            if comp.enable() && (index >= ctrl.num_code() || comp.is_remap()) {
+                self.memory.write_word_32(addr, 0)?;
+                cleared += 1;
+            }
+        }
+
+        // Ensure the writes reach the target before AIRCR.SYSRESETREQ.
+        self.memory.flush()?;
+        tracing::debug!(cleared, "Cleared firmware FPB remaps before reset");
+        Ok(())
+    }
+
     fn set_core_status(&mut self, new_status: CoreStatus) {
         super::update_core_status(&mut self.memory, &mut self.state.current_state, new_status);
     }
@@ -869,11 +910,12 @@ impl CoreInterface for Armv7m<'_> {
         self.state.clear_pending_step();
         self.state.pc_written = false;
 
+        self.clear_firmware_remaps_before_reset()?;
         clear_step_before_reset(&mut *self.memory, false)?;
 
         self.sequence
             .reset_system(&mut *self.memory, crate::CoreType::Armv7m, None)?;
-        // Invalidate cached state: chip reset clears FP_CTRL and core status
+        // Invalidate cached state after reset; the debug domain may survive.
         self.set_core_status(CoreStatus::Unknown);
         self.state.hw_breakpoints_enabled = false;
         Ok(())
@@ -886,12 +928,13 @@ impl CoreInterface for Armv7m<'_> {
         self.state.clear_pending_step();
         self.state.pc_written = false;
 
+        self.clear_firmware_remaps_before_reset()?;
         clear_step_before_reset(&mut *self.memory, true)?;
 
         self.sequence
             .reset_system(&mut *self.memory, crate::CoreType::Armv7m, None)?;
 
-        // Invalidate cached state: chip reset clears FP_CTRL and core status
+        // Invalidate cached state after reset; the debug domain may survive.
         self.set_core_status(CoreStatus::Unknown);
         self.state.hw_breakpoints_enabled = false;
 
@@ -1040,38 +1083,29 @@ impl CoreInterface for Armv7m<'_> {
 
     /// See docs on the [`CoreInterface::hw_breakpoints`] trait.
     fn hw_breakpoints(&mut self) -> Result<Vec<Option<u64>>, Error> {
-        let mut breakpoints = vec![];
         let num_hw_breakpoints = self.available_breakpoint_units()? as usize;
-        { 0..num_hw_breakpoints }.try_for_each(|bp_unit_index| {
-            let raw_val = self.memory.read_word_32(FpCtrl::get_mmio_address())?;
-            let ctrl_reg = FpCtrl::from(raw_val);
-            // FpRev1 and FpRev2 needs different decoding of the register value, but the location where we read from is the same ...
-            let reg_addr = FpRev1CompX::get_mmio_address() + (bp_unit_index * size_of::<u32>()) as u64;
-            // The raw breakpoint address as read from memory.
-            let register_value = self.memory.read_word_32(reg_addr)?;
-            // The breakpoint address after it has been adjusted for FpRev 1 or 2.
-            let breakpoint:u32;
-            if register_value & 0b1 == 0b1 {
-                // We only care about `enabled` breakpoints.
-                if ctrl_reg.rev() == 0 {
-                    let Some(address) = FpRev1CompX::get_breakpoint_comparator(register_value)? else {
-                        // Keep the comparator index, but do not expose a ROM patch as a breakpoint.
-                        breakpoints.push(None);
-                        return Ok(());
-                    };
-                    breakpoint = address;
-                } else if ctrl_reg.rev() == 1 {
-                    breakpoint = FpRev2CompX::from(register_value).bpaddr() << 1;
-                } else {
-                    tracing::warn!("This chip uses FPBU revision {}, which is not yet supported. HW breakpoints are not available.", ctrl_reg.rev());
-                    return Err(Error::Other(format!("This chip uses FPBU revision {}, which is not yet supported. HW breakpoints are not available.", ctrl_reg.rev())));
-                }
-                breakpoints.push(Some(breakpoint as u64));
+        let ctrl = FpCtrl::from(self.memory.read_word_32(FpCtrl::get_mmio_address())?);
+        let mut breakpoints = Vec::with_capacity(num_hw_breakpoints);
+
+        for index in 0..num_hw_breakpoints {
+            let addr = FpRev1CompX::get_mmio_address() + (index * size_of::<u32>()) as u64;
+            let raw = self.memory.read_word_32(addr)?;
+            let breakpoint = if raw & 1 == 0 {
+                None
+            } else if ctrl.rev() == 0 {
+                FpRev1CompX::get_breakpoint_comparator(raw)?.map(u64::from)
+            } else if ctrl.rev() == 1 {
+                Some(u64::from(FpRev2CompX::from(raw).bpaddr() << 1))
             } else {
-                breakpoints.push(None);
-            }
-            Ok(())
-        })?;
+                return Err(Error::Other(format!(
+                    "This chip uses FPBU revision {}, which is not yet supported. HW breakpoints are not available.",
+                    ctrl.rev()
+                )));
+            };
+            // Exactly one entry per comparator, including reserved remap slots.
+            breakpoints.push(breakpoint);
+        }
+
         Ok(breakpoints)
     }
 
