@@ -539,15 +539,22 @@ impl From<FpRev1CompX> for u32 {
 }
 
 impl FpRev1CompX {
+    /// An enabled FPB v1 instruction remap is owned by the firmware, not the debugger.
+    fn is_remap(&self) -> bool {
+        self.enable() && self.replace() == 0b00
+    }
+
     /// Get the correct comparator value stored at the given address
     /// This will adjust the `FpRev1CompX.comp() result based on the `FpRev1CompX.replace()` specification
     /// NOTE: Does not support a `replace value of '11'
-    fn get_breakpoint_comparator(register_value: u32) -> Result<u32, Error> {
+    fn get_breakpoint_comparator(register_value: u32) -> Result<Option<u32>, Error> {
         let fp1_val = FpRev1CompX::from(register_value);
-        if fp1_val.replace() == 0b01 {
-            Ok(fp1_val.comp() << 2)
+        if !fp1_val.enable() || fp1_val.is_remap() {
+            Ok(None)
+        } else if fp1_val.replace() == 0b01 {
+            Ok(Some(fp1_val.comp() << 2))
         } else if fp1_val.replace() == 0b10 {
-            Ok((fp1_val.comp() << 2) | 0x2)
+            Ok(Some((fp1_val.comp() << 2) | 0x2))
         } else {
             Err(Error::Arm(ArmError::Other(format!(
                 "Unsupported breakpoint comparator value {:#08x} for HW breakpoint. Breakpoint must be on half-word boundaries",
@@ -1047,7 +1054,12 @@ impl CoreInterface for Armv7m<'_> {
             if register_value & 0b1 == 0b1 {
                 // We only care about `enabled` breakpoints.
                 if ctrl_reg.rev() == 0 {
-                    breakpoint = FpRev1CompX::get_breakpoint_comparator(register_value)?;
+                    let Some(address) = FpRev1CompX::get_breakpoint_comparator(register_value)? else {
+                        // Keep the comparator index, but do not expose a ROM patch as a breakpoint.
+                        breakpoints.push(None);
+                        return Ok(());
+                    };
+                    breakpoint = address;
                 } else if ctrl_reg.rev() == 1 {
                     breakpoint = FpRev2CompX::from(register_value).bpaddr() << 1;
                 } else {
@@ -1063,7 +1075,53 @@ impl CoreInterface for Armv7m<'_> {
         Ok(breakpoints)
     }
 
+    fn is_hw_breakpoint_unit_reserved(&mut self, bp_unit_index: usize) -> Result<bool, Error> {
+        let ctrl = FpCtrl::from(self.memory.read_word_32(FpCtrl::get_mmio_address())?);
+        if ctrl.rev() != 0 {
+            return Ok(false);
+        }
+
+        if bp_unit_index >= ctrl.num_code() as usize {
+            // Literal comparators cannot be used for instruction breakpoints.
+            return Ok(true);
+        }
+
+        let reg_addr = FpRev1CompX::get_mmio_address() + (bp_unit_index * size_of::<u32>()) as u64;
+        Ok(FpRev1CompX::from(self.memory.read_word_32(reg_addr)?).is_remap())
+    }
+
     fn enable_breakpoints(&mut self, state: bool) -> Result<(), Error> {
+        if !state {
+            let ctrl = FpCtrl::from(self.memory.read_word_32(FpCtrl::get_mmio_address())?);
+            if ctrl.rev() == 0 && ctrl.enable() {
+                let mut has_remap = false;
+                let mut has_breakpoint = false;
+                for index in 0..(ctrl.num_code() + ctrl.num_lit()) {
+                    let addr = FpRev1CompX::get_mmio_address() + u64::from(index) * 4;
+                    let comp = FpRev1CompX::from(self.memory.read_word_32(addr)?);
+                    if comp.enable() {
+                        if index >= ctrl.num_code() || comp.is_remap() {
+                            has_remap = true;
+                        } else {
+                            has_breakpoint = true;
+                        }
+                    }
+                }
+
+                // FP_CTRL.ENABLE also controls firmware ROM patches. For this workaround,
+                // refuse to disable real breakpoints while remapping is active.
+                if has_remap {
+                    if has_breakpoint {
+                        return Err(Error::Other(
+                            "Cannot globally disable FPB breakpoints while firmware ROM remapping is active".to_string(),
+                        ));
+                    }
+                    self.state.hw_breakpoints_enabled = false;
+                    return Ok(());
+                }
+            }
+        }
+
         let mut val = FpCtrl::from(0);
         val.set_key(true);
         val.set_enable(state);
@@ -1091,6 +1149,11 @@ impl CoreInterface for Armv7m<'_> {
         let ctrl_reg = FpCtrl::from(raw_val);
 
         let val = if ctrl_reg.rev() == 0 {
+            if self.is_hw_breakpoint_unit_reserved(bp_unit_index)? {
+                return Err(Error::Other(format!(
+                    "FPB comparator {bp_unit_index} is reserved for firmware remapping"
+                )));
+            }
             FpRev1CompX::breakpoint_configuration(addr)?.into()
         } else if ctrl_reg.rev() == 1 {
             FpRev2CompX::breakpoint_configuration(addr).into()
@@ -1116,6 +1179,9 @@ impl CoreInterface for Armv7m<'_> {
     }
 
     fn clear_hw_breakpoint(&mut self, bp_unit_index: usize) -> Result<(), Error> {
+        if self.is_hw_breakpoint_unit_reserved(bp_unit_index)? {
+            return Ok(());
+        }
         let mut val = FpRev1CompX::from(0);
         val.set_enable(false);
 
@@ -1217,6 +1283,27 @@ impl CoreMemoryInterface for Armv7m<'_> {
     fn memory_mut(&mut self) -> &mut dyn MemoryInterface<Self::ErrorType> {
         self.memory.as_mut()
     }
+}
+
+#[test]
+fn firmware_remap_is_not_a_breakpoint() {
+    let remap = 0x0001_1999;
+    assert!(FpRev1CompX::from(remap).is_remap());
+    assert_eq!(FpRev1CompX::get_breakpoint_comparator(remap).unwrap(), None);
+    assert!(!FpRev1CompX::from(remap & !1).is_remap());
+    assert_eq!(
+        FpRev1CompX::get_breakpoint_comparator(remap & !1).unwrap(),
+        None
+    );
+    assert_eq!(
+        FpRev1CompX::get_breakpoint_comparator(remap | (1 << 30)).unwrap(),
+        Some(0x0001_1998)
+    );
+    assert_eq!(
+        FpRev1CompX::get_breakpoint_comparator(remap | (2 << 30)).unwrap(),
+        Some(0x0001_199a)
+    );
+    assert!(FpRev1CompX::get_breakpoint_comparator(remap | (3 << 30)).is_err());
 }
 
 #[test]

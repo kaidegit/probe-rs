@@ -79,9 +79,15 @@ pub trait CoreInterface: MemoryInterface {
     fn available_breakpoint_units(&mut self) -> Result<u32, Error>;
 
     /// Read the hardware breakpoints from FpComp registers, and adds them to the Result Vector.
-    /// A value of None in any position of the Vector indicates that the position is unset/available.
+    /// A value of None indicates that the position does not contain a hardware breakpoint.
+    /// Check whether the unit is reserved before allocating it.
     /// We intentionally return all breakpoints, irrespective of whether they are enabled or not.
     fn hw_breakpoints(&mut self) -> Result<Vec<Option<u64>>, Error>;
+
+    /// Whether a comparator unit is reserved for a non-debugger purpose.
+    fn is_hw_breakpoint_unit_reserved(&mut self, _unit_index: usize) -> Result<bool, Error> {
+        Ok(false)
+    }
 
     /// Enables breakpoints on this core. If a breakpoint is set, it will halt as soon as it is hit.
     fn enable_breakpoints(&mut self, state: bool) -> Result<(), Error>;
@@ -416,10 +422,16 @@ impl<'probe> Core<'probe> {
         let breakpoint_comparator_index =
             match breakpoints.iter().position(|&bp| bp == Some(address)) {
                 Some(breakpoint_comparator_index) => breakpoint_comparator_index,
-                None => breakpoints
-                    .iter()
-                    .position(|bp| bp.is_none())
-                    .ok_or_else(|| Error::Other("No available hardware breakpoints".to_string()))?,
+                None => {
+                    let mut free_index = None;
+                    for (index, bp) in breakpoints.iter().enumerate() {
+                        if bp.is_none() && !self.inner.is_hw_breakpoint_unit_reserved(index)? {
+                            free_index = Some(index);
+                            break;
+                        }
+                    }
+                    free_index.ok_or_else(|| Error::Other("No available hardware breakpoints".to_string()))?
+                }
             };
 
         tracing::debug!(
@@ -605,6 +617,10 @@ impl CoreInterface for Core<'_> {
 
     fn hw_breakpoints(&mut self) -> Result<Vec<Option<u64>>, Error> {
         self.inner.hw_breakpoints()
+    }
+
+    fn is_hw_breakpoint_unit_reserved(&mut self, unit_index: usize) -> Result<bool, Error> {
+        self.inner.is_hw_breakpoint_unit_reserved(unit_index)
     }
 
     fn enable_breakpoints(&mut self, state: bool) -> Result<(), Error> {
